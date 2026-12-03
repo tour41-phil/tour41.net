@@ -1,7 +1,7 @@
 # ==========================================================================
 # tour41.net – WordPress stack
 # ==========================================================================
-# Services: WordPress (php-fpm), Nginx, MariaDB, Redis, Watchtower
+# Services: WordPress (php-fpm), Nginx, MariaDB, Redis, WP-Cron, Watchtower
 # Routing:  Traefik (external) → Nginx → php-fpm
 # Updates:  Watchtower pulls new GHCR images for selected services
 # ==========================================================================
@@ -26,6 +26,8 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
+    # Ceiling only (normal use ~450 MB); keeps one service from starving the host.
+    mem_limit: 1g
     logging:
       driver: local
       options:
@@ -73,6 +75,7 @@ services:
         define('WP_REDIS_HOST', 'redis');
         define('WP_REDIS_PORT', 6379);
         define('WP_CACHE', true);
+        define('DISABLE_WP_CRON', true);
         if (getenv('WP_HOME')) define('WP_HOME', getenv('WP_HOME'));
         if (getenv('WP_SITEURL')) define('WP_SITEURL', getenv('WP_SITEURL'));
     volumes:
@@ -81,6 +84,8 @@ services:
       - ${BACKUP_HOST_PATH:-.}/updraft:/backups
     networks:
       - backend
+    # 5 php-fpm workers use ~450 MB; at the cap the kernel kills a worker, not the host.
+    mem_limit: 1g
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
     logging:
@@ -111,6 +116,31 @@ services:
       - "traefik.http.routers.tour41.tls=true"
       - "traefik.http.routers.tour41.tls.certresolver=${CERT_RESOLVER:-letsencrypt}"
       - "traefik.http.services.tour41.loadbalancer.server.port=80"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── WP-Cron (replaces page-load triggered cron, see DISABLE_WP_CRON) ────
+  wp-cron:
+    image: nginx:1.27.4-alpine
+    restart: unless-stopped
+    depends_on:
+      - nginx
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          wget -q -O /dev/null -T 300 --header "Host: $${DOMAIN}" --header "X-Forwarded-Proto: https" http://nginx/wp-cron.php || echo "wp-cron request failed"
+          sleep 60
+        done
+    environment:
+      DOMAIN: ${DOMAIN:-tour41.net}
+    networks:
+      - backend
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
     logging:
       driver: local
       options:
@@ -193,14 +223,17 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
+      # Docker 29 rejects watchtower's default API 1.25 (crash-looped since then).
+      DOCKER_API_VERSION: "1.44"
       WATCHTOWER_LABEL_ENABLE: "true"
       WATCHTOWER_CLEANUP: "true"
       WATCHTOWER_POLL_INTERVAL: "3600"
       WATCHTOWER_INCLUDE_RESTARTING: "true"
       WATCHTOWER_ROLLING_RESTART: "true"
+    # Exact container names (compose project "tour41net"); bare service names never matched.
     command:
-      - wordpress
-      - backup
+      - tour41net-wordpress-1
+      - tour41net-backup-1
     networks:
       - backend
     logging:
